@@ -345,10 +345,9 @@ impl Profile {
 
 /// Load a profile from a JSON file on disk.
 pub fn load_profile(path: &Path) -> Result<Profile, ProfileError> {
-    let file =
-        std::fs::File::open(path).map_err(|e| ProfileError::Io(path.display().to_string(), e))?;
-    let reader = std::io::BufReader::new(file);
-    let mut profile: Profile = serde_json::from_reader(reader)
+    let bytes =
+        crate::data_files::read(path).map_err(|e| ProfileError::Io(path.display().to_string(), e))?;
+    let mut profile: Profile = serde_json::from_slice(&bytes)
         .map_err(|e| ProfileError::Parse(path.display().to_string(), e))?;
     validate_profile(&profile)?;
     // Resolve the default base+fog column so the field is usable straight

@@ -1,5 +1,6 @@
 pub mod color_reference;
 pub mod data;
+pub mod data_files;
 pub mod enlarger;
 pub mod gamut_compression;
 pub mod input_gamut;

@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = ["wgpu-backend"]
-wgpu-backend = ["dep:wgpu"]
+wgpu-backend = ["dep:wgpu", "dep:futures-channel"]
 cuda-backend = ["dep:cudarc"]
 precision-f64 = ["spektrafilm-math/precision-f64"]
 
@@ -19,15 +19,17 @@ wgpu = { workspace = true, optional = true, features = ["wgsl"] }
 cudarc = { version = "0.19.7", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12000"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 pollster = "0.4"
+web-time = "1"
+futures-channel = { version = "0.3", optional = true }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(all(target_os = "macos", not(target_arch = "wasm32")))'.dependencies]
 # Native BLAS for CPU spectral integration — matches numpy's
 # Accelerate-backed einsum bit-exactly on macOS.
 cblas = "0.4"
 blas-src = { version = "0.10", features = ["accelerate"] }
 accelerate-src = "0.3"
 
-[target.'cfg(all(not(target_os = "macos"), not(target_os = "windows")))'.dependencies]
+[target.'cfg(all(not(target_os = "macos"), not(target_os = "windows"), not(target_arch = "wasm32")))'.dependencies]
 cblas = "0.4"
 blas-src = { version = "0.10", features = ["openblas"] }
 openblas-src = "0.10"

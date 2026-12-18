@@ -99,6 +99,34 @@ pub struct WgpuBackend {
     pipeline_cache: std::sync::Mutex<std::collections::HashMap<usize, CachedPipeline>>,
 }
 
+/// A submitted film chain whose output is still on the GPU.
+#[cfg(feature = "wgpu-backend")]
+pub struct PendingFilmChain {
+    buffer: wgpu::Buffer,
+    width: u32,
+    height: u32,
+}
+
+#[cfg(feature = "wgpu-backend")]
+impl PendingFilmChain {
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Copy the mapped output out of the buffer. The buffer must be mapped.
+    fn into_image(self) -> ImageBuf {
+        let data = self.buffer.slice(..).get_mapped_range();
+        let out_f32: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
+        drop(data);
+        self.buffer.unmap();
+        ImageBuf::from_data(self.width, self.height, f32_to_scalars(out_f32))
+    }
+}
+
 #[cfg(feature = "wgpu-backend")]
 struct CachedPipeline {
     bind_group_layout: wgpu::BindGroupLayout,
@@ -108,16 +136,24 @@ struct CachedPipeline {
 #[cfg(feature = "wgpu-backend")]
 impl WgpuBackend {
     pub fn new() -> Option<Self> {
+        pollster::block_on(Self::new_async())
+    }
+
+    /// Async constructor. Browsers cannot block on adapter/device requests,
+    /// so the web bindings await this directly.
+    pub async fn new_async() -> Option<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             ..Default::default()
         });
 
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))?;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            })
+            .await?;
 
         // The default `Limits` cap storage buffer bindings at 128 MB,
         // which a 6-channel ≥ 14 MP image exceeds (image_bytes =
@@ -151,16 +187,18 @@ impl WgpuBackend {
         } else {
             wgpu::Features::empty()
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("spektrafilm"),
-                required_features: opt_feats,
-                required_limits: limits,
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
-        .ok()?;
+        let (device, queue) = adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("spektrafilm"),
+                    required_features: opt_feats,
+                    required_limits: limits,
+                    memory_hints: wgpu::MemoryHints::Performance,
+                },
+                None,
+            )
+            .await
+            .ok()?;
 
         tracing::info!(
             adapter = adapter_info.name,
@@ -240,7 +278,7 @@ impl WgpuBackend {
         n_pixels: u32,
         output_idx: usize,
     ) -> Vec<f32> {
-        let t_start = std::time::Instant::now();
+        let t_start = web_time::Instant::now();
         let layout_entries: Vec<wgpu::BindGroupLayoutEntry> = bindings
             .iter()
             .enumerate()
@@ -754,8 +792,16 @@ impl WgpuBackend {
     /// and unsharp as a single command buffer with ping-pong image storage.
     /// Only one upload at the start and one readback at the end.
     pub fn run_film_chain(&self, p: &crate::FilmChainParams<'_>) -> ImageBuf {
+        let pending = self.submit_film_chain(p);
+        self.read_film_chain_blocking(pending)
+    }
+
+    /// Encode and submit the resident film chain without waiting for it.
+    /// Pair with [`Self::read_film_chain`] (async, browser-safe) or
+    /// [`Self::read_film_chain_blocking`] (native).
+    pub fn submit_film_chain(&self, p: &crate::FilmChainParams<'_>) -> PendingFilmChain {
         use wgpu::util::DeviceExt;
-        let t_start = std::time::Instant::now();
+        let t_start = web_time::Instant::now();
         // Pull all references into locals so the existing body below
         // doesn't need a rewrite — only the param sources change.
         let image = p.image;
@@ -1632,38 +1678,45 @@ impl WgpuBackend {
         if let Some(rb) = readback.as_ref() {
             encoder.copy_buffer_to_buffer(&buf_b, 0, rb, 0, img_bytes as u64);
         }
-        // Everything since function entry: CPU-side param prep, buffer
-        // creation/uploads, and command encoding.
-        let cpu_setup_ms = t_start.elapsed().as_secs_f32() * 1000.0;
+        tracing::debug!(
+            cpu_setup_ms = format!("{:.1}", t_start.elapsed().as_secs_f32() * 1000.0),
+            "film chain submitted"
+        );
         self.queue.submit(Some(encoder.finish()));
 
-        // Single sync point at the end. Map buf_b directly on the zero-copy
-        // path, or the staging buffer otherwise.
-        let map_target = readback.as_ref().unwrap_or(&buf_b);
-        let slice = map_target.slice(..);
+        // Map buf_b directly on the zero-copy path, or the staging buffer otherwise.
+        PendingFilmChain {
+            buffer: readback.unwrap_or(buf_b),
+            width: image.width,
+            height: image.height,
+        }
+    }
+
+    /// Wait for a submitted film chain by blocking on device polling.
+    pub fn read_film_chain_blocking(&self, pending: PendingFilmChain) -> ImageBuf {
+        let slice = pending.buffer.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             tx.send(r).unwrap();
         });
         self.device.poll(wgpu::Maintain::Wait);
         rx.recv().unwrap().unwrap();
-        let gpu_wait_ms = t_start.elapsed().as_secs_f32() * 1000.0 - cpu_setup_ms;
-        let data = slice.get_mapped_range();
-        let out_f32: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
-        drop(data);
-        map_target.unmap();
+        pending.into_image()
+    }
 
-        let out = ImageBuf::from_data(image.width, image.height, f32_to_scalars(out_f32));
-        tracing::debug!(
-            cpu_setup_ms = format!("{cpu_setup_ms:.1}"),
-            gpu_wait_ms = format!("{gpu_wait_ms:.1}"),
-            readback_ms = format!(
-                "{:.1}",
-                t_start.elapsed().as_secs_f32() * 1000.0 - cpu_setup_ms - gpu_wait_ms
-            ),
-            "film chain timings"
-        );
-        out
+    /// Wait for a submitted film chain without blocking the thread. Browsers
+    /// resolve buffer mapping from their event loop, so this must be awaited.
+    pub async fn read_film_chain(&self, pending: PendingFilmChain) -> Result<ImageBuf, String> {
+        let slice = pending.buffer.slice(..);
+        let (tx, rx) = futures_channel::oneshot::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device.poll(wgpu::Maintain::Poll);
+        rx.await
+            .map_err(|_| "film chain readback was cancelled".to_string())?
+            .map_err(|e| format!("film chain readback failed: {e}"))?;
+        Ok(pending.into_image())
     }
 
     /// Get-or-compile a pipeline by shader source + binding layout. Cached by
