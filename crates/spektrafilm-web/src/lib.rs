@@ -12,6 +12,7 @@
 //! blocks on GPU polling.
 
 use std::path::{Path, PathBuf};
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Mutex;
 
@@ -165,18 +166,20 @@ impl Engine {
         let pipeline = Pipeline::new_with_spectral(film, print, params, data_root())
             .map_err(|e| JsError::new(&e))?;
         Ok(FilmPipeline {
-            pipeline: Rc::new(pipeline),
+            pipeline: Rc::new(RefCell::new(pipeline)),
         })
     }
 
     /// Process interleaved RGB f32 pixels (`width * height * 3`). Resolves to
-    /// interleaved RGB f32 output of the same size.
+    /// interleaved RGB f32 output of the same size. `grain_seed` selects the
+    /// grain pattern, so pass a different value per video frame.
     pub fn process(
         &self,
         pipeline: &FilmPipeline,
         width: u32,
         height: u32,
         rgb: Vec<f32>,
+        grain_seed: u32,
     ) -> Result<js_sys::Promise, JsError> {
         let expected = width as usize * height as usize * 3;
         if rgb.len() != expected {
@@ -189,7 +192,8 @@ impl Engine {
         let pipeline = Rc::clone(&pipeline.pipeline);
         Ok(wasm_bindgen_futures::future_to_promise(async move {
             let image = ImageBuf::from_data(width, height, rgb.into_iter().map(from_f32).collect());
-            let fallback = pipeline.process(image, backend.as_ref());
+            pipeline.borrow_mut().grain_seed = grain_seed;
+            let fallback = pipeline.borrow().process(image, backend.as_ref());
             let pending = backend.pending.lock().unwrap().take();
             let output = match pending {
                 Some(pending) => backend
@@ -209,5 +213,5 @@ impl Engine {
 /// A configured film → print → scan pipeline.
 #[wasm_bindgen]
 pub struct FilmPipeline {
-    pipeline: Rc<Pipeline>,
+    pipeline: Rc<RefCell<Pipeline>>,
 }

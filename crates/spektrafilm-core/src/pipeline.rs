@@ -116,6 +116,8 @@ pub struct Pipeline {
     preflash_raw: [f64; 3],
     /// Output gamut compressor (built once; identity unless oklch is enabled).
     output_gamut: crate::gamut_compression::OutputGamutCompress,
+    /// Seed for the GPU grain pattern; vary it per frame for animated grain.
+    pub grain_seed: u32,
 }
 
 impl Pipeline {
@@ -181,6 +183,7 @@ impl Pipeline {
             print_illuminant,
             preflash_raw: [0.0; 3],
             output_gamut,
+            grain_seed: 0,
         }
     }
 
@@ -456,6 +459,7 @@ impl Pipeline {
             print_illuminant,
             preflash_raw,
             output_gamut,
+            grain_seed: 0,
         })
     }
 
@@ -1013,7 +1017,7 @@ impl Pipeline {
                     g.uniformity[2] as f32,
                 ],
                 n_sub_layers: n_sub,
-                base_seed: 0,
+                base_seed: self.grain_seed,
                 grain_blur: g.blur,
                 monochrome: g.monochrome,
             })
